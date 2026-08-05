@@ -565,12 +565,17 @@ void IoTaWattComponent::sampling_task(void *arg) {
         continue;
       }
 
+      // 'double' compensates a pure-240V load measured with a single CT on one
+      // leg: the VT reference is line-to-neutral (~one leg), so real_power is
+      // half the true load power and gets x2. Current is NOT scaled — the CT
+      // reads the real conductor current (e.g. 40A stays 40A per leg, not 80A).
+      // pf is derived from unscaled sums, so it is left untouched.
       float scale = input.double_input ? 2.0f : 1.0f;
 
       ChannelData &data = self->channel_data_[input.channel];
       portENTER_CRITICAL(&data.mux);
       data.v_rms = res.v_rms;
-      data.i_rms = res.i_rms * scale;
+      data.i_rms = res.i_rms;
       data.active_power = res.real_power * scale;
       data.pf = res.pf;
       data.count++;
