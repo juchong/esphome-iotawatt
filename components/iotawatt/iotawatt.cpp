@@ -3,6 +3,7 @@
 #include "esphome/core/application.h"
 #include <cmath>
 #include <algorithm>
+#include <cstdio>
 #include "esp_timer.h"
 #include "driver/gpio.h"
 #include "soc/spi_struct.h"
@@ -15,6 +16,45 @@ namespace esphome {
 namespace iotawatt {
 
 static const char *TAG = "iotawatt";
+static constexpr size_t MAX_SAMPLES = 10000;
+static constexpr uint32_t STALE_SAMPLE_TIMEOUT_MS = 15000;
+
+enum SampleFailureReason : uint8_t {
+  SAMPLE_FAILURE_NONE = 0,
+  SAMPLE_FAILURE_VT_SIGNAL,
+  SAMPLE_FAILURE_TIMEOUT,
+  SAMPLE_FAILURE_BUFFER_OVERRUN,
+  SAMPLE_FAILURE_CROSSINGS,
+  SAMPLE_FAILURE_SAMPLE_COUNT,
+  SAMPLE_FAILURE_HALF_CYCLE_BALANCE,
+  SAMPLE_FAILURE_FREQUENCY,
+  SAMPLE_FAILURE_VOLTAGE,
+};
+
+static const char *sample_failure_to_string(uint8_t reason) {
+  switch (reason) {
+    case SAMPLE_FAILURE_NONE:
+      return "awaiting first sample";
+    case SAMPLE_FAILURE_VT_SIGNAL:
+      return "VT signal missing";
+    case SAMPLE_FAILURE_TIMEOUT:
+      return "sampling timeout";
+    case SAMPLE_FAILURE_BUFFER_OVERRUN:
+      return "sample buffer overrun";
+    case SAMPLE_FAILURE_CROSSINGS:
+      return "invalid VT crossings";
+    case SAMPLE_FAILURE_SAMPLE_COUNT:
+      return "low sample count";
+    case SAMPLE_FAILURE_HALF_CYCLE_BALANCE:
+      return "unbalanced VT half-cycles";
+    case SAMPLE_FAILURE_FREQUENCY:
+      return "invalid VT frequency";
+    case SAMPLE_FAILURE_VOLTAGE:
+      return "invalid VT voltage";
+    default:
+      return "unknown sampling error";
+  }
+}
 
 struct SampleCycleResult {
   bool success{false};
@@ -27,6 +67,7 @@ struct SampleCycleResult {
   int samples{0};
   uint16_t vt_offset{2048};
   uint16_t ct_offset{2048};
+  uint8_t failure_reason{SAMPLE_FAILURE_NONE};
 };
 
 // SPI Configuration
@@ -74,6 +115,7 @@ void IoTaWattComponent::setup() {
 
   // Initialize Channel Data
   channel_data_.resize(15); // Max 15 channels
+  health_mux_ = portMUX_INITIALIZER_UNLOCKED;
   for (auto &data : channel_data_) {
     data.v_rms = 0;
     data.i_rms = 0;
@@ -81,11 +123,20 @@ void IoTaWattComponent::setup() {
     data.pf = 0;
     data.frequency = 0;
     data.count = 0;
+    data.last_success_ms = 0;
+    data.consecutive_failures = 0;
+    data.stale_reported = false;
     data.mux = portMUX_INITIALIZER_UNLOCKED;
   }
 
   // Start Sampling Task on Core 1 - run highest priority to make sure nothing interrupts sampling
-  xTaskCreatePinnedToCore(sampling_task, "iotawatt_task", 8192, this, configMAX_PRIORITIES - 1, &task_handle_, 1);
+  BaseType_t task_result = xTaskCreatePinnedToCore(
+      sampling_task, "iotawatt_task", 8192, this, configMAX_PRIORITIES - 1, &task_handle_, 1);
+  if (task_result != pdPASS) {
+    ESP_LOGE(TAG, "Failed to create sampling task: %d", task_result);
+    task_handle_ = nullptr;
+    this->mark_failed();
+  }
 }
 
 void IoTaWattComponent::add_input_vt(uint8_t channel, std::string name, float cal, float phase, bool reverse, sensor::Sensor *voltage_sensor, sensor::Sensor *frequency_sensor, const std::vector<float>& p50, const std::vector<float>& p60) {
@@ -136,6 +187,11 @@ void IoTaWattComponent::add_input_ct(uint8_t channel, std::string name, float ca
 }
 
 void IoTaWattComponent::update() {
+  uint32_t now = millis();
+  uint32_t stale_channels = 0;
+  uint32_t oldest_age_ms = 0;
+  bool all_channels_have_data = true;
+
   for (const auto &input : inputs_) {
     if (input.channel >= channel_data_.size()) continue;
 
@@ -148,11 +204,28 @@ void IoTaWattComponent::update() {
     float pf = data.pf;
     float freq = data.frequency;
     uint32_t c = data.count;
+    uint32_t last_success_ms = data.last_success_ms;
+    uint32_t consecutive_failures = data.consecutive_failures;
+    bool stale = c == 0 || (now - last_success_ms) > STALE_SAMPLE_TIMEOUT_MS;
+    bool stale_changed = stale != data.stale_reported;
+    data.stale_reported = stale;
     portEXIT_CRITICAL(&data.mux);
 
-    ESP_LOGD(TAG, "Ch%d count=%u v=%.2f i=%.2f p=%.2f", input.channel, c, v, i, p);
+    uint32_t age_ms = c == 0 ? 0 : now - last_success_ms;
+    if (c == 0) {
+      all_channels_have_data = false;
+    } else {
+      oldest_age_ms = std::max(oldest_age_ms, age_ms);
+    }
 
-    if (c > 0) {
+    ESP_LOGD(TAG, "Ch%d count=%lu age=%lums failures=%lu v=%.2f i=%.2f p=%.2f", input.channel,
+             static_cast<unsigned long>(c), static_cast<unsigned long>(age_ms),
+             static_cast<unsigned long>(consecutive_failures), v, i, p);
+
+    if (!stale) {
+      if (stale_changed) {
+        ESP_LOGI(TAG, "Ch%d sampling recovered", input.channel);
+      }
       if (input.type == INPUT_TYPE_VT) {
         if (input.voltage_sensor) input.voltage_sensor->publish_state(v);
         if (input.frequency_sensor) input.frequency_sensor->publish_state(freq);
@@ -162,7 +235,47 @@ void IoTaWattComponent::update() {
         if (input.pf_sensor) input.pf_sensor->publish_state(pf);
       }
     } else {
-      ESP_LOGW(TAG, "Ch%d has no data (count=0)", input.channel);
+      stale_channels++;
+      if (stale_changed) {
+        ESP_LOGW(TAG, "Ch%d is stale (count=%lu, age=%lums, consecutive failures=%lu)", input.channel,
+                 static_cast<unsigned long>(c), static_cast<unsigned long>(age_ms),
+                 static_cast<unsigned long>(consecutive_failures));
+      }
+      if (input.type == INPUT_TYPE_VT) {
+        if (input.voltage_sensor) input.voltage_sensor->publish_state(NAN);
+        if (input.frequency_sensor) input.frequency_sensor->publish_state(NAN);
+      } else {
+        if (input.power_sensor) input.power_sensor->publish_state(NAN);
+        if (input.current_sensor) input.current_sensor->publish_state(NAN);
+        if (input.pf_sensor) input.pf_sensor->publish_state(NAN);
+      }
+    }
+  }
+
+  uint32_t sampling_errors;
+  uint8_t last_failure_channel;
+  uint8_t last_failure_reason;
+  portENTER_CRITICAL(&health_mux_);
+  sampling_errors = sampling_error_count_;
+  last_failure_channel = last_failure_channel_;
+  last_failure_reason = last_failure_reason_;
+  portEXIT_CRITICAL(&health_mux_);
+
+  if (stale_channels_sensor_) stale_channels_sensor_->publish_state(stale_channels);
+  if (sampling_errors_sensor_) sampling_errors_sensor_->publish_state(sampling_errors);
+  if (oldest_sample_age_sensor_) {
+    oldest_sample_age_sensor_->publish_state(
+        all_channels_have_data ? static_cast<float>(oldest_age_ms) / 1000.0f : NAN);
+  }
+  if (health_status_sensor_) {
+    if (stale_channels == 0) {
+      health_status_sensor_->publish_state("healthy");
+    } else {
+      char status[96];
+      snprintf(status, sizeof(status), "%lu stale; last error ch%u: %s",
+               static_cast<unsigned long>(stale_channels), static_cast<unsigned int>(last_failure_channel),
+               sample_failure_to_string(last_failure_reason));
+      health_status_sensor_->publish_state(status);
     }
   }
 }
@@ -174,6 +287,10 @@ void IoTaWattComponent::dump_config() {
   LOG_PIN("  MISO Pin: ", this->miso_pin_);
   LOG_PIN("  CS Pin 0: ", this->cs_pin_0_);
   LOG_PIN("  CS Pin 1: ", this->cs_pin_1_);
+  LOG_SENSOR("  ", "Stale channels", this->stale_channels_sensor_);
+  LOG_SENSOR("  ", "Sampling errors", this->sampling_errors_sensor_);
+  LOG_SENSOR("  ", "Oldest sample age", this->oldest_sample_age_sensor_);
+  LOG_TEXT_SENSOR("  ", "Health status", this->health_status_sensor_);
   for (const auto &input : inputs_) {
     ESP_LOGCONFIG(TAG, "  Input %d: %s (%s)", input.channel, input.name.c_str(), input.type == INPUT_TYPE_VT ? "VT" : "CT");
   }
@@ -271,14 +388,21 @@ static inline uint16_t read_adc_fast(uint32_t cs_mask, uint32_t data_word) {
 static SampleCycleResult sample_cycle(const InputConfig &vt_config,
                                       const InputConfig &ct_config, 
                                       uint16_t &vt_offset, uint16_t &ct_offset,
-                                      float &frequency, float aref) {
+                                      float &frequency, float aref,
+                                      std::vector<int16_t> &v_samples,
+                                      std::vector<int16_t> &i_samples) {
   SampleCycleResult result;
   result.vt_offset = vt_offset;
   result.ct_offset = ct_offset;
 
-  constexpr int MAX_SAMPLES = 10000;
-  std::vector<int16_t> v_samples(MAX_SAMPLES + 1);
-  std::vector<int16_t> i_samples(MAX_SAMPLES + 1);
+  if (v_samples.size() < MAX_SAMPLES + 1 || i_samples.size() < MAX_SAMPLES + 1) {
+    result.failure_reason = SAMPLE_FAILURE_BUFFER_OVERRUN;
+    return result;
+  }
+  // These buffers are shared between channel sweeps. Clear every element,
+  // including the interpolation wrap slot, before collecting a new cycle.
+  std::fill(v_samples.begin(), v_samples.end(), 0);
+  std::fill(i_samples.begin(), i_samples.end(), 0);
 
   // Scan VT for 20ms to find midpoint and confirm signal
   uint16_t min_val = 4096;
@@ -308,6 +432,7 @@ static SampleCycleResult sample_cycle(const InputConfig &vt_config,
              (unsigned) (max_val - min_val), has_signal);
   }
   if (!has_signal) {
+    result.failure_reason = SAMPLE_FAILURE_VT_SIGNAL;
     return result;
   }
 
@@ -343,6 +468,7 @@ static SampleCycleResult sample_cycle(const InputConfig &vt_config,
 
     if (crossCount) {
       if (samples >= MAX_SAMPLES) {
+        result.failure_reason = SAMPLE_FAILURE_BUFFER_OVERRUN;
         return result; // failure: overrun
       }
       v_samples[samples] = storeV;
@@ -361,8 +487,10 @@ static SampleCycleResult sample_cycle(const InputConfig &vt_config,
 
     // Timeout safeguards
     if ((esp_cpu_get_cycle_count() - start_cycles) > timeout_cycles) {
+      result.failure_reason = SAMPLE_FAILURE_TIMEOUT;
       return result;
     } else if (!crossGuard && !Vsensed) {
+      result.failure_reason = SAMPLE_FAILURE_VT_SIGNAL;
       return result;
     }
 
@@ -411,18 +539,21 @@ static SampleCycleResult sample_cycle(const InputConfig &vt_config,
   }
 
   if (samples == 0 || first_cross_us == 0 || last_cross_us <= first_cross_us) {
+    result.failure_reason = SAMPLE_FAILURE_CROSSINGS;
     return result;
   }
 
   // Reject very low sample count
   if (samples < 320) {
     result.low_quality = true;
+    result.failure_reason = SAMPLE_FAILURE_SAMPLE_COUNT;
     return result;
   }
 
   // Reject unbalanced half-cycles
   if (std::abs(samples - (midCrossSamples * 2)) > 8) {
     result.low_quality = true;
+    result.failure_reason = SAMPLE_FAILURE_HALF_CYCLE_BALANCE;
     return result;
   }
 
@@ -438,6 +569,11 @@ static SampleCycleResult sample_cycle(const InputConfig &vt_config,
 
   // Frequency estimate
   float Hz = 1000000.0f / static_cast<float>(last_cross_us - first_cross_us);
+  if (!std::isfinite(Hz) || Hz < 45.0f || Hz > 65.0f) {
+    result.low_quality = true;
+    result.failure_reason = SAMPLE_FAILURE_FREQUENCY;
+    return result;
+  }
   frequency = (0.9f * frequency) + (0.1f * Hz);
   result.frequency = frequency;
 
@@ -489,6 +625,15 @@ static SampleCycleResult sample_cycle(const InputConfig &vt_config,
   float i_rms = i_ratio * sqrt(static_cast<double>(sum_i_sq_corrected) / samples);
   float real_power = v_ratio * i_ratio * (static_cast<double>(sum_vi_corrected) / samples);
 
+  // The supported VTs are mains references (nominally 120V or 230V). Reject
+  // implausible values so a disconnected or misconfigured reference cannot
+  // continue publishing believable-looking current and power readings.
+  if (!std::isfinite(v_rms) || v_rms < 60.0f || v_rms > 300.0f) {
+    result.low_quality = true;
+    result.failure_reason = SAMPLE_FAILURE_VOLTAGE;
+    return result;
+  }
+
   if (v_rms < 1.0f) v_rms = 0.0f;
   if (i_rms < 0.1f) i_rms = 0.0f;
   if (std::abs(real_power) < 1.0f) real_power = 0.0f;
@@ -538,8 +683,19 @@ void IoTaWattComponent::sampling_task(void *arg) {
 
   static uint32_t last_log_ms = 0;
 
+  // Allocate once for the lifetime of the task. sample_cycle() clears both
+  // buffers before every channel sweep, avoiding repeated heap churn without
+  // allowing samples from one channel to leak into the next.
+  std::vector<int16_t> v_samples(MAX_SAMPLES + 1, 0);
+  std::vector<int16_t> i_samples(MAX_SAMPLES + 1, 0);
+
   while (true) {
-    spi_device_acquire_bus(self->spi_device_0_, portMAX_DELAY);
+    esp_err_t acquire_result = spi_device_acquire_bus(self->spi_device_0_, portMAX_DELAY);
+    if (acquire_result != ESP_OK) {
+      ESP_LOGE(TAG, "Failed to acquire SPI bus: %d", acquire_result);
+      vTaskDelay(100 / portTICK_PERIOD_MS);
+      continue;
+    }
     // Ensure SPI hardware registers are primed for VT before fast path
     read_adc_fast(vt_config.cs_mask, vt_config.data_word);
 
@@ -559,9 +715,29 @@ void IoTaWattComponent::sampling_task(void *arg) {
 
       SampleCycleResult res = sample_cycle(vt_config, input, 
                                            vt_offset, ct_offsets[input.channel],
-                                           self->frequency_, aref);
+                                           self->frequency_, aref,
+                                           v_samples, i_samples);
 
       if (!res.success || res.low_quality) {
+        ChannelData &data = self->channel_data_[input.channel];
+        uint32_t failures;
+        portENTER_CRITICAL(&data.mux);
+        data.consecutive_failures++;
+        failures = data.consecutive_failures;
+        portEXIT_CRITICAL(&data.mux);
+
+        portENTER_CRITICAL(&self->health_mux_);
+        self->sampling_error_count_++;
+        self->last_failure_channel_ = input.channel;
+        self->last_failure_reason_ = res.failure_reason;
+        portEXIT_CRITICAL(&self->health_mux_);
+
+        // Log the first failure promptly, then only every 100 consecutive
+        // failures until the channel recovers.
+        if (failures == 1 || failures % 100 == 0) {
+          ESP_LOGW(TAG, "Ch%d sampling failed (%s), consecutive failures=%lu", input.channel,
+                   sample_failure_to_string(res.failure_reason), static_cast<unsigned long>(failures));
+        }
         continue;
       }
 
@@ -573,13 +749,22 @@ void IoTaWattComponent::sampling_task(void *arg) {
       float scale = input.double_input ? 2.0f : 1.0f;
 
       ChannelData &data = self->channel_data_[input.channel];
+      uint32_t recovered_failures;
       portENTER_CRITICAL(&data.mux);
+      recovered_failures = data.consecutive_failures;
       data.v_rms = res.v_rms;
       data.i_rms = res.i_rms;
       data.active_power = res.real_power * scale;
       data.pf = res.pf;
       data.count++;
+      data.last_success_ms = millis();
+      data.consecutive_failures = 0;
       portEXIT_CRITICAL(&data.mux);
+
+      if (recovered_failures > 0) {
+        ESP_LOGI(TAG, "Ch%d sampling recovered after %lu failures", input.channel,
+                 static_cast<unsigned long>(recovered_failures));
+      }
 
       if (!vt_rms_valid) {
         vt_rms_for_sweep = res.v_rms;
@@ -605,6 +790,7 @@ void IoTaWattComponent::sampling_task(void *arg) {
       if (vt_rms_valid) {
         vt_data.v_rms = vt_rms_for_sweep;
         vt_data.count++;
+        vt_data.last_success_ms = millis();
       }
       if (frequency_valid) {
         vt_data.frequency = frequency_for_vt;

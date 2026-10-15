@@ -79,8 +79,20 @@ sensor:
     clk_pin: 12
     mosi_pin: 11
     miso_pin: 13
-    cs_pin_0: 9
+    cs_pin_0: 7
     cs_pin_1: 10
+    stale_channels:
+      name: "IoTaWatt Stale Channels"
+      entity_category: diagnostic
+    sampling_errors:
+      name: "IoTaWatt Sampling Errors"
+      entity_category: diagnostic
+    oldest_sample_age:
+      name: "IoTaWatt Oldest Sample Age"
+      entity_category: diagnostic
+    health_status:
+      name: "IoTaWatt Health"
+      entity_category: diagnostic
     inputs:
       - channel: 0
         name: "Reference"
@@ -133,6 +145,25 @@ sensor:
     lambda: |-
       return id(l1_power).state + id(l2_power).state;
 ```
+
+### Sampling health
+
+The four optional diagnostic entities above make the sampling loop observable in
+Home Assistant:
+
+- `stale_channels` is the number of configured inputs without a valid sample in
+  the last 15 seconds.
+- `sampling_errors` is a cumulative counter of rejected channel sample cycles.
+- `oldest_sample_age` is the age of the oldest valid configured-channel sample;
+  it is unavailable until every configured channel has produced data.
+- `health_status` reports `healthy` or a concise stale-channel/last-error reason.
+
+When a channel becomes stale, its measurement entities publish `NaN` so Home
+Assistant marks them unavailable instead of indefinitely retaining an old but
+plausible value. The device log reports the first failure, every 100th
+consecutive failure, and recovery. VT cycles are rejected if their raw waveform
+is missing, frequency is outside 45–65 Hz, or calibrated RMS voltage is outside
+60–300 V.
 
 ## Future Improvements
 

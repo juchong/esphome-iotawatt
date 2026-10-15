@@ -2,7 +2,7 @@
 # for an ESP32-S3, driven by this component. This mirrors a real working build
 # and documents the full peripheral wiring.
 #
-# SECRETS: replace the api encryption key, OTA password, and AP password below,
+# SECRETS: replace the API encryption key and AP password below,
 # and define wifi_ssid / wifi_password in your secrets.yaml. Never commit real
 # keys/passwords.
 #
@@ -32,7 +32,7 @@
 
 substitutions:
   node_name: iotawatt
-  node_id: iotawatt
+  node_id: iotawatt_monitor
   friendly_node_name: "IoTaWatt"
   device_description: "IoTaWatt energy monitor (ESP32-S3 swap)"
 
@@ -133,7 +133,7 @@ light:
     pin: GPIO21
     num_leds: 1
     chipset: WS2812
-    rgb_order: RGB
+    channel_colors: RGB
     entity_category: diagnostic
 
 # Connectivity/health indicator: evaluate current state every few seconds and set
@@ -191,7 +191,8 @@ api:
 
 ota:
   - platform: esphome
-    password: "REPLACE_WITH_YOUR_OTA_PASSWORD"
+    # ESPHome 2026.9+ reuses the API Noise key and encrypts the firmware image.
+    encryption:
 
 wifi:
   ssid: !secret wifi_ssid
@@ -208,6 +209,9 @@ captive_portal:
 
 web_server:
   port: 80
+  # Keep routine OTA on the encrypted native ESPHome transport. The captive
+  # portal still provides recovery OTA only while its fallback AP is active.
+  ota: false
 
 text_sensor:
   - platform: debug
@@ -236,6 +240,18 @@ sensor:
     miso_pin: 13
     cs_pin_0: 7
     cs_pin_1: 10
+    stale_channels:
+      name: "IoTaWatt Stale Channels"
+      entity_category: diagnostic
+    sampling_errors:
+      name: "IoTaWatt Sampling Errors"
+      entity_category: diagnostic
+    oldest_sample_age:
+      name: "IoTaWatt Oldest Sample Age"
+      entity_category: diagnostic
+    health_status:
+      name: "IoTaWatt Health"
+      entity_category: diagnostic
     inputs:
       # --- Reference voltage transformer (channel 0) --------------------------
       # Set `model` + `cal` to match your actual VT.

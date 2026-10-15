@@ -1,7 +1,9 @@
+import math
+
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import pins
-from esphome.components import sensor
+from esphome.components import sensor, text_sensor
 from esphome.const import (
     CONF_ID,
     CONF_NAME,
@@ -13,8 +15,10 @@ from esphome.const import (
     DEVICE_CLASS_POWER_FACTOR,
     DEVICE_CLASS_VOLTAGE,
     STATE_CLASS_MEASUREMENT,
+    STATE_CLASS_TOTAL_INCREASING,
     UNIT_AMPERE,
     UNIT_HERTZ,
+    UNIT_SECOND,
     UNIT_VOLT,
     UNIT_WATT,
 )
@@ -40,8 +44,13 @@ CONF_MISO_PIN = "miso_pin"
 CONF_CS_PIN_0 = "cs_pin_0"
 CONF_CS_PIN_1 = "cs_pin_1"
 
+CONF_STALE_CHANNELS = "stale_channels"
+CONF_SAMPLING_ERRORS = "sampling_errors"
+CONF_OLDEST_SAMPLE_AGE = "oldest_sample_age"
+CONF_HEALTH_STATUS = "health_status"
+
 iotawatt_ns = cg.esphome_ns.namespace("iotawatt")
-IoTaWattComponent = iotawatt_ns.class_("IoTaWattComponent", cg.Component)
+IoTaWattComponent = iotawatt_ns.class_("IoTaWattComponent", cg.PollingComponent)
 
 VOLTAGE_SENSOR_SCHEMA = sensor.sensor_schema(
     unit_of_measurement=UNIT_VOLT,
@@ -77,6 +86,48 @@ POWER_FACTOR_SENSOR_SCHEMA = sensor.sensor_schema(
     device_class=DEVICE_CLASS_POWER_FACTOR,
     state_class=STATE_CLASS_MEASUREMENT,
 )
+
+STALE_CHANNELS_SENSOR_SCHEMA = sensor.sensor_schema(
+    accuracy_decimals=0,
+    state_class=STATE_CLASS_MEASUREMENT,
+)
+
+SAMPLING_ERRORS_SENSOR_SCHEMA = sensor.sensor_schema(
+    accuracy_decimals=0,
+    state_class=STATE_CLASS_TOTAL_INCREASING,
+)
+
+OLDEST_SAMPLE_AGE_SENSOR_SCHEMA = sensor.sensor_schema(
+    unit_of_measurement=UNIT_SECOND,
+    accuracy_decimals=1,
+    state_class=STATE_CLASS_MEASUREMENT,
+)
+
+HEALTH_STATUS_SENSOR_SCHEMA = text_sensor.text_sensor_schema()
+
+VT_MODELS = {
+    "Jameco/112336",
+    "JW-95001-NA",
+    "Ideal 77DE-06-09(EU)",
+    "Ideal 77DB-06-09(UK)",
+    "TDC DA-10-09-E6",
+    "Jameco/2270815",
+    "M9233",
+    "DCSS AC910(Aus)",
+    "Powertech MP-3027(Aus)",
+    "Ideal 77DE-06-09-V(EU)",
+    "Ideal 77DE-06-09-VI(EU)",
+    "Ideal 77DA-10-09-MI(USA)",
+    "TDC DE-10-09(EU)",
+    "Jameco/100061",
+    "Jameco/102234",
+    "Jameco/2227444",
+    "CUI 41A-9-1000",
+    "AX-27750-H",
+    "TDC DA-10-09",
+    "generic120V",
+    "generic240V",
+}
 
 PHASE_TABLES = {
     # VT (Voltage Transformers)
@@ -204,17 +255,62 @@ def _validate_input(value):
     return value
 
 
-CONFIG_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.declare_id(IoTaWattComponent),
-        cv.Required(CONF_INPUTS): cv.ensure_list(_validate_input),
-        cv.Required(CONF_CLK_PIN): pins.gpio_output_pin_schema,
-        cv.Required(CONF_MOSI_PIN): pins.gpio_output_pin_schema,
-        cv.Required(CONF_MISO_PIN): pins.gpio_input_pin_schema,
-        cv.Required(CONF_CS_PIN_0): pins.gpio_output_pin_schema,
-        cv.Required(CONF_CS_PIN_1): pins.gpio_output_pin_schema,
-    }
-).extend(cv.polling_component_schema("5s"))
+def _validate_config(config):
+    inputs = config[CONF_INPUTS]
+    vt_inputs = [item for item in inputs if item[CONF_TYPE] == "VT"]
+    if len(vt_inputs) != 1:
+        raise cv.Invalid("Exactly one VT input is required.")
+    if vt_inputs[0][CONF_CHANNEL] != 0:
+        raise cv.Invalid("The VT input must use channel 0 (ADC0 reference input).")
+
+    channels = [item[CONF_CHANNEL] for item in inputs]
+    if len(channels) != len(set(channels)):
+        raise cv.Invalid("Each IoTaWatt input channel may be configured only once.")
+
+    for item in inputs:
+        typ = item[CONF_TYPE]
+        model = item.get(CONF_MODEL)
+        if model is not None:
+            if model not in PHASE_TABLES:
+                raise cv.Invalid(f"Unknown IoTaWatt transformer model: {model}")
+            if typ == "VT" and model not in VT_MODELS:
+                raise cv.Invalid(f"Model {model} is a CT and cannot be used as a VT.")
+            if typ == "CT" and model in VT_MODELS:
+                raise cv.Invalid(f"Model {model} is a VT and cannot be used as a CT.")
+        elif CONF_CAL not in item:
+            raise cv.Invalid(
+                f"Channel {item[CONF_CHANNEL]} requires either a known model or an explicit cal value."
+            )
+
+        cal = item.get(CONF_CAL)
+        if cal is not None and (not math.isfinite(cal) or cal <= 0):
+            raise cv.Invalid(f"Channel {item[CONF_CHANNEL]} cal must be finite and greater than zero.")
+        for key in (CONF_PHASE, CONF_VPHASE):
+            value = item.get(key)
+            if value is not None and not math.isfinite(value):
+                raise cv.Invalid(f"Channel {item[CONF_CHANNEL]} {key} must be finite.")
+
+    return config
+
+
+CONFIG_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(IoTaWattComponent),
+            cv.Required(CONF_INPUTS): cv.ensure_list(_validate_input),
+            cv.Required(CONF_CLK_PIN): pins.gpio_output_pin_schema,
+            cv.Required(CONF_MOSI_PIN): pins.gpio_output_pin_schema,
+            cv.Required(CONF_MISO_PIN): pins.gpio_input_pin_schema,
+            cv.Required(CONF_CS_PIN_0): pins.gpio_output_pin_schema,
+            cv.Required(CONF_CS_PIN_1): pins.gpio_output_pin_schema,
+            cv.Optional(CONF_STALE_CHANNELS): STALE_CHANNELS_SENSOR_SCHEMA,
+            cv.Optional(CONF_SAMPLING_ERRORS): SAMPLING_ERRORS_SENSOR_SCHEMA,
+            cv.Optional(CONF_OLDEST_SAMPLE_AGE): OLDEST_SAMPLE_AGE_SENSOR_SCHEMA,
+            cv.Optional(CONF_HEALTH_STATUS): HEALTH_STATUS_SENSOR_SCHEMA,
+        }
+    ).extend(cv.polling_component_schema("5s")),
+    _validate_config,
+)
 
 
 async def to_code(config):
@@ -231,6 +327,19 @@ async def to_code(config):
     cg.add(var.set_cs_pin_0(cs0))
     cs1 = await cg.gpio_pin_expression(config[CONF_CS_PIN_1])
     cg.add(var.set_cs_pin_1(cs1))
+
+    if CONF_STALE_CHANNELS in config:
+        stale_channels = await sensor.new_sensor(config[CONF_STALE_CHANNELS])
+        cg.add(var.set_stale_channels_sensor(stale_channels))
+    if CONF_SAMPLING_ERRORS in config:
+        sampling_errors = await sensor.new_sensor(config[CONF_SAMPLING_ERRORS])
+        cg.add(var.set_sampling_errors_sensor(sampling_errors))
+    if CONF_OLDEST_SAMPLE_AGE in config:
+        oldest_sample_age = await sensor.new_sensor(config[CONF_OLDEST_SAMPLE_AGE])
+        cg.add(var.set_oldest_sample_age_sensor(oldest_sample_age))
+    if CONF_HEALTH_STATUS in config:
+        health_status = await text_sensor.new_text_sensor(config[CONF_HEALTH_STATUS])
+        cg.add(var.set_health_status_sensor(health_status))
 
     for input_conf in config[CONF_INPUTS]:
         ch = input_conf[CONF_CHANNEL]
