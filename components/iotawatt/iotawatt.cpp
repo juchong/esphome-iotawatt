@@ -337,22 +337,14 @@ static float lookup_phase(const std::vector<float>& table, float current) {
   if (table.empty()) {
     return 0.0f;
   }
-  
-  // Table format: [phase1, current1, phase2, current2, ...]
-  // Find the bracket where current falls
-  for (size_t i = 0; i < table.size() - 2; i += 2) {
-    float curr_threshold = table[i + 1];
-    if (current <= curr_threshold) {
+
+  // Each threshold ends a phase range. The final phase has no upper limit.
+  for (size_t i = 0; i + 2 < table.size(); i += 2) {
+    if (current <= table[i + 1]) {
       return table[i];
     }
   }
-  
-  // Return last phase if beyond table range
-  if (table.size() >= 2) {
-    return table[table.size() - 2];
-  }
-  
-  return 0.0f;
+  return table.back();
 }
 
 // Get phase correction based on load and frequency
